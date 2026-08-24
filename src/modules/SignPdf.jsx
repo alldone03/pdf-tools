@@ -559,14 +559,14 @@ const SignPdf = () => {
 
     if (!pdfFile) {
         return (
-            <div className="p-8 max-w-3xl mx-auto space-y-8">
-                <h2 className="text-3xl font-bold text-slate-800 tracking-tight">Sign PDF</h2>
-                <div className="bg-white p-12 rounded-2xl shadow-xl border border-slate-100 text-center">
-                    <div className="w-20 h-20 bg-blue-50 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-6">
-                        <Plus size={40} />
+            <div className="p-4 sm:p-6 lg:p-8 max-w-3xl mx-auto space-y-6 sm:space-y-8">
+                <h2 className="text-2xl sm:text-3xl font-bold text-slate-800 tracking-tight">Sign PDF</h2>
+                <div className="bg-white p-6 sm:p-12 rounded-2xl shadow-xl border border-slate-100 text-center">
+                    <div className="w-16 h-16 sm:w-20 sm:h-20 bg-blue-50 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-4 sm:mb-6">
+                        <Plus size={36} />
                     </div>
-                    <h3 className="text-2xl font-semibold mb-2">Upload your PDF</h3>
-                    <p className="text-slate-500 mb-8">Choose the PDF document you want to sign</p>
+                    <h3 className="text-xl sm:text-2xl font-semibold mb-2">Upload your PDF</h3>
+                    <p className="text-slate-500 text-sm sm:text-base mb-6 sm:mb-8">Choose the PDF document you want to sign</p>
                     <Dropzone onDrop={onDropPdf} accept={{ 'application/pdf': [] }} multiple={false} />
                 </div>
             </div>
@@ -577,39 +577,39 @@ const SignPdf = () => {
     const currentPageElements = elements.filter(el => el.page === currPage);
 
     return (
-        <div className="flex flex-col h-screen bg-slate-50 overflow-hidden">
+        <div className="flex flex-col h-[calc(100vh-60px)] lg:h-screen bg-slate-50 overflow-hidden">
             {/* Header */}
-            <div className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between z-10">
+            <div className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 sm:py-4 flex flex-wrap items-center justify-between gap-3 z-10">
                 <div className="flex items-center space-x-3">
-                    <div className="bg-blue-600 p-2 rounded-lg text-white">
-                        <Download size={20} />
+                    <div className="bg-blue-600 p-2 rounded-lg text-white shrink-0">
+                        <Download size={18} />
                     </div>
-                    <div>
-                        <h2 className="text-lg font-bold text-slate-900 leading-tight">Sign & Edit PDF</h2>
-                        <p className="text-xs text-slate-500 font-medium truncate max-w-[200px]">{pdfFile.name}</p>
+                    <div className="min-w-0">
+                        <h2 className="text-base sm:text-lg font-bold text-slate-900 leading-tight">Sign & Edit PDF</h2>
+                        <p className="text-xs text-slate-500 font-medium truncate max-w-[150px] sm:max-w-[240px]">{pdfFile.name}</p>
                     </div>
                 </div>
-                <div className="flex items-center space-x-3">
+                <div className="flex items-center space-x-2 sm:space-x-3">
                     <button
                         onClick={() => setPdfFile(null)}
-                        className="text-sm font-semibold text-slate-600 hover:text-red-600 transition-colors px-3 py-2 rounded-lg hover:bg-red-50"
+                        className="text-xs sm:text-sm font-semibold text-slate-600 hover:text-red-600 transition-colors px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-lg hover:bg-red-50"
                     >
                         Change PDF
                     </button>
                     <button
                         onClick={runSave}
                         disabled={elements.length === 0 || processing}
-                        className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white px-6 py-2.5 rounded-xl font-bold flex items-center transition-all shadow-lg shadow-blue-200 active:scale-95 cursor-pointer"
+                        className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white px-4 sm:px-6 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-bold flex items-center transition-all shadow-lg shadow-blue-200 active:scale-95 cursor-pointer"
                     >
-                        {processing ? <Loader2 className="animate-spin mr-2" size={18} /> : <Download className="mr-2" size={18} />}
+                        {processing ? <Loader2 className="animate-spin mr-1.5 sm:mr-2" size={16} /> : <Download className="mr-1.5 sm:mr-2" size={16} />}
                         Save Signed PDF
                     </button>
                 </div>
             </div>
 
-            <div className="flex-1 flex overflow-hidden">
+            <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
                 {/* Sidebar */}
-                <div className="w-80 bg-white border-r border-slate-200 flex flex-col h-full shadow-sm">
+                <div className="w-full md:w-80 max-h-[38vh] md:max-h-full bg-white border-b md:border-b-0 md:border-r border-slate-200 flex flex-col shadow-sm shrink-0">
                     <div className="p-4 border-b border-slate-100 space-y-3">
                         <h3 className="text-sm font-bold text-slate-400 uppercase tracking-wider">Tambah Elemen</h3>
 
