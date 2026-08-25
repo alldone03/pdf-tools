@@ -121,10 +121,41 @@ const OrganizePdf = () => {
         setPages(prev => prev.filter((_, i) => i !== index));
     };
 
-    // Helper: Convert canvas data URL or Object URL to PNG ArrayBuffer for image embedding
+    // Helper: Convert canvas data URL or Object URL to ArrayBuffer
     const urlToArrayBuffer = async (url) => {
         const response = await fetch(url);
         return await response.arrayBuffer();
+    };
+
+    // Helper: Compress/convert canvas data URL or Object URL to optimized JPEG ArrayBuffer
+    const imageToJpegBuffer = async (imgUrl, quality = 0.85) => {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                canvas.width = img.width;
+                canvas.height = img.height;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0);
+                canvas.toBlob(
+                    async (blob) => {
+                        if (blob) {
+                            const buffer = await blob.arrayBuffer();
+                            resolve(buffer);
+                        } else {
+                            reject(new Error("Failed to convert image to JPEG blob"));
+                        }
+                    },
+                    'image/jpeg',
+                    quality
+                );
+            };
+            img.onerror = (err) => reject(err);
+            img.src = imgUrl;
+        });
     };
 
     // Download Single Page in chosen format ('pdf' | 'png' | 'jpg')
@@ -139,15 +170,23 @@ const OrganizePdf = () => {
 
                 if (pageItem.isImage) {
                     let imgBuffer = pageItem.fileBuffer;
-                    if (!imgBuffer) {
-                        imgBuffer = await urlToArrayBuffer(pageItem.image);
-                    }
-
                     let embeddedImg;
-                    if (pageItem.fileType === 'image/jpeg' || pageItem.fileType === 'image/jpg') {
+                    const isJpg = pageItem.fileType === 'image/jpeg' || pageItem.fileType === 'image/jpg';
+
+                    if (isJpg && imgBuffer) {
                         embeddedImg = await singlePdf.embedJpg(imgBuffer);
                     } else {
-                        embeddedImg = await singlePdf.embedPng(imgBuffer);
+                        try {
+                            if (imgBuffer && pageItem.fileType === 'image/png') {
+                                embeddedImg = await singlePdf.embedPng(imgBuffer);
+                            } else {
+                                const jpegBuf = await imageToJpegBuffer(pageItem.image, 0.85);
+                                embeddedImg = await singlePdf.embedJpg(jpegBuf);
+                            }
+                        } catch (e) {
+                            const fallbackBuf = imgBuffer || (await urlToArrayBuffer(pageItem.image));
+                            embeddedImg = await singlePdf.embedPng(fallbackBuf);
+                        }
                     }
 
                     const page = singlePdf.addPage([embeddedImg.width, embeddedImg.height]);
@@ -158,7 +197,7 @@ const OrganizePdf = () => {
                     singlePdf.addPage(copiedPage);
                 }
 
-                const pdfBytes = await singlePdf.save();
+                const pdfBytes = await singlePdf.save({ useObjectStreams: true });
                 const blob = new Blob([pdfBytes], { type: 'application/pdf' });
                 saveAs(blob, `${cleanName}_page_${index + 1}.pdf`);
                 addLog(`Downloaded Page ${index + 1} as .pdf!`);
@@ -220,36 +259,82 @@ const OrganizePdf = () => {
         try {
             const newPdf = await PDFDocument.create();
             const pdfDocCache = new Map();
+            const bufferMap = new Map(); // fileBuffer -> { srcDoc, indicesSet, copiedPagesMap }
 
+            // Step 1: Collect unique page indices needed for each source PDF document
+            for (let i = 0; i < pages.length; i++) {
+                const item = pages[i];
+                if (!item.isImage && item.fileBuffer) {
+                    let entry = bufferMap.get(item.fileBuffer);
+                    if (!entry) {
+                        let srcDoc = pdfDocCache.get(item.fileBuffer);
+                        if (!srcDoc) {
+                            srcDoc = await PDFDocument.load(item.fileBuffer);
+                            pdfDocCache.set(item.fileBuffer, srcDoc);
+                        }
+                        entry = { srcDoc, indicesSet: new Set(), copiedPagesMap: new Map() };
+                        bufferMap.set(item.fileBuffer, entry);
+                    }
+                    entry.indicesSet.add(item.originalIndex);
+                }
+            }
+
+            // Step 2: Batch copy pages for each source document in a single copyPages call
+            for (const entry of bufferMap.values()) {
+                const uniqueIndices = Array.from(entry.indicesSet);
+                if (uniqueIndices.length > 0) {
+                    const copiedPages = await newPdf.copyPages(entry.srcDoc, uniqueIndices);
+                    uniqueIndices.forEach((origIdx, idxInCopied) => {
+                        entry.copiedPagesMap.set(origIdx, copiedPages[idxInCopied]);
+                    });
+                }
+            }
+
+            // Cache embedded images to prevent duplicate embedding bloat
+            const imageCache = new Map();
+
+            // Step 3: Append pages to newPdf in user-specified display order
             for (let i = 0; i < pages.length; i++) {
                 const item = pages[i];
                 if (item.isImage) {
-                    let imgBuffer = item.fileBuffer;
-                    if (!imgBuffer) {
-                        imgBuffer = await urlToArrayBuffer(item.image);
-                    }
-
                     let embeddedImg;
-                    if (item.fileType === 'image/jpeg' || item.fileType === 'image/jpg') {
-                        embeddedImg = await newPdf.embedJpg(imgBuffer);
+                    const cacheKey = item.fileBuffer || item.image;
+                    if (imageCache.has(cacheKey)) {
+                        embeddedImg = imageCache.get(cacheKey);
                     } else {
-                        embeddedImg = await newPdf.embedPng(imgBuffer);
+                        let imgBuffer = item.fileBuffer;
+                        const isJpg = item.fileType === 'image/jpeg' || item.fileType === 'image/jpg';
+
+                        if (isJpg && imgBuffer) {
+                            embeddedImg = await newPdf.embedJpg(imgBuffer);
+                        } else {
+                            try {
+                                if (imgBuffer && item.fileType === 'image/png') {
+                                    embeddedImg = await newPdf.embedPng(imgBuffer);
+                                } else {
+                                    const jpegBuf = await imageToJpegBuffer(item.image, 0.85);
+                                    embeddedImg = await newPdf.embedJpg(jpegBuf);
+                                }
+                            } catch (err) {
+                                const fallbackBuf = imgBuffer || (await urlToArrayBuffer(item.image));
+                                embeddedImg = await newPdf.embedPng(fallbackBuf);
+                            }
+                        }
+                        imageCache.set(cacheKey, embeddedImg);
                     }
 
                     const page = newPdf.addPage([embeddedImg.width, embeddedImg.height]);
                     page.drawImage(embeddedImg, { x: 0, y: 0, width: embeddedImg.width, height: embeddedImg.height });
                 } else {
-                    let srcDoc = pdfDocCache.get(item.fileBuffer);
-                    if (!srcDoc) {
-                        srcDoc = await PDFDocument.load(item.fileBuffer);
-                        pdfDocCache.set(item.fileBuffer, srcDoc);
+                    const entry = bufferMap.get(item.fileBuffer);
+                    if (entry && entry.copiedPagesMap.has(item.originalIndex)) {
+                        const copiedPage = entry.copiedPagesMap.get(item.originalIndex);
+                        newPdf.addPage(copiedPage);
                     }
-                    const [copiedPage] = await newPdf.copyPages(srcDoc, [item.originalIndex]);
-                    newPdf.addPage(copiedPage);
                 }
             }
 
-            const pdfBytes = await newPdf.save();
+            const pdfBytes = await newPdf.save({ useObjectStreams: true });
             const blob = new Blob([pdfBytes], { type: 'application/pdf' });
             saveAs(blob, `organized_document_${Date.now()}.pdf`);
             addLog("Organized PDF saved successfully!");
