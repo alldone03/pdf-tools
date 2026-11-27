@@ -9,11 +9,44 @@ import { Loader2, Download, Trash2 } from 'lucide-react';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
+const formatBytes = (bytes) => {
+    if (!bytes || bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
+};
+
+const applyGrayscale = (context, width, height) => {
+    const imageData = context.getImageData(0, 0, width, height);
+    const data = imageData.data;
+    for (let i = 0; i < data.length; i += 4) {
+        const gray = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+        data[i] = gray;
+        data[i + 1] = gray;
+        data[i + 2] = gray;
+    }
+    context.putImageData(imageData, 0, 0);
+};
+
+const canvasToJpegBytes = (canvas, qualityRatio) => new Promise((resolve, reject) => {
+    canvas.toBlob(async (blob) => {
+        if (!blob) {
+            reject(new Error('Failed to encode page image as JPEG.'));
+            return;
+        }
+        resolve(new Uint8Array(await blob.arrayBuffer()));
+    }, 'image/jpeg', qualityRatio);
+});
+
 const PdfTools = () => {
     const [mode, setMode] = useState('img2pdf');
     const [files, setFiles] = useState([]);
     const [processing, setProcessing] = useState(false);
-    const [compressQuality, setCompressQuality] = useState(0.6); // 0.1 to 1.0
+    const [compressQuality, setCompressQuality] = useState(60); // 1 to 100 (%)
+    const [compressScale, setCompressScale] = useState(100); // 20 to 200 (% of 72 DPI)
+    const [compressGrayscale, setCompressGrayscale] = useState(false);
+    const [compressStats, setCompressStats] = useState(null);
     const [logs, setLogs] = useState([]);
 
     const addLog = (msg) => setLogs(prev => [...prev, msg]);
@@ -28,16 +61,19 @@ const PdfTools = () => {
             return;
         }
         setFiles(prev => [...prev, ...acceptedFiles]);
+        setCompressStats(null);
         addLog(`Added ${acceptedFiles.length} files.`);
     };
 
     const removeFile = (index) => {
         setFiles(prev => prev.filter((_, i) => i !== index));
+        setCompressStats(null);
     };
 
     const reset = () => {
         setFiles([]);
         setLogs([]);
+        setCompressStats(null);
     }
 
     const runImg2Pdf = async () => {
@@ -111,52 +147,89 @@ const PdfTools = () => {
     };
 
     const runCompress = async () => {
-        // "Compress" via re-encoding images at lower quality
-        const zip = new JSZip();
+        const renderScale = compressScale / 100;
+        const qualityRatio = compressQuality / 100;
+        let totalOriginalBytes = 0;
+        let totalCompressedBytes = 0;
 
         for (const file of files) {
+            let pdf = null;
             try {
-                addLog(`Compressing ${file.name} (Quality: ${Math.round(compressQuality * 100)}%)...`);
+                addLog(`Compressing ${file.name} (Quality: ${compressQuality}%, Scale: ${renderScale.toFixed(2)}x${compressGrayscale ? ', Grayscale' : ''})...`);
                 const arrayBuffer = await file.arrayBuffer();
                 const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
-                const pdf = await loadingTask.promise;
+                pdf = await loadingTask.promise;
 
                 const newPdf = await PDFDocument.create();
 
                 for (let i = 1; i <= pdf.numPages; i++) {
                     const page = await pdf.getPage(i);
-                    // Scale 1.0 = 72DPI usually. 
-                    // To maintain decent resolution but compress, we can use e.g. scale 1.5 or 2 and low JPG quality
-                    const viewport = page.getViewport({ scale: 1.5 });
+                    const baseViewport = page.getViewport({ scale: 1.0 });
+                    const renderViewport = page.getViewport({ scale: renderScale });
+
                     const canvas = document.createElement('canvas');
-                    const context = canvas.getContext('2d');
-                    canvas.height = viewport.height;
-                    canvas.width = viewport.width;
+                    const context = canvas.getContext('2d', { willReadFrequently: compressGrayscale });
+                    canvas.width = Math.max(1, Math.floor(renderViewport.width));
+                    canvas.height = Math.max(1, Math.floor(renderViewport.height));
 
-                    await page.render({ canvasContext: context, viewport: viewport }).promise;
+                    // Fill white background so transparent PDF regions don't turn black in JPEG
+                    context.fillStyle = '#ffffff';
+                    context.fillRect(0, 0, canvas.width, canvas.height);
 
-                    // Export as JPEG with chosen quality
-                    const jpegData = canvas.toDataURL('image/jpeg', compressQuality);
-                    const jpegImage = await newPdf.embedJpg(jpegData);
+                    await page.render({ canvasContext: context, viewport: renderViewport }).promise;
 
-                    const newPage = newPdf.addPage([viewport.width, viewport.height]);
+                    if (compressGrayscale) {
+                        applyGrayscale(context, canvas.width, canvas.height);
+                    }
+
+                    const jpegBytes = await canvasToJpegBytes(canvas, qualityRatio);
+                    const jpegImage = await newPdf.embedJpg(jpegBytes);
+
+                    // Preserve original PDF page dimensions while embedding downscaled/compressed image
+                    const newPage = newPdf.addPage([baseViewport.width, baseViewport.height]);
                     newPage.drawImage(jpegImage, {
                         x: 0,
                         y: 0,
-                        width: viewport.width,
-                        height: viewport.height
+                        width: baseViewport.width,
+                        height: baseViewport.height
                     });
+
+                    page.cleanup();
+                    canvas.width = 0;
+                    canvas.height = 0;
                 }
 
-                const pdfBytes = await newPdf.save();
-                // If multiple files, zip them or save individually? 
-                // Let's save individually for simplicity or zip if multiple.
-                // Assuming mostly single file use case for compress, but let's just save individually loop
-                saveAs(new Blob([pdfBytes], { type: 'application/pdf' }), `${file.name.replace('.pdf', '')}_compressed.pdf`);
+                const pdfBytes = await newPdf.save({ useObjectStreams: true });
+                const compressedBlob = new Blob([pdfBytes], { type: 'application/pdf' });
 
+                totalOriginalBytes += file.size;
+                totalCompressedBytes += compressedBlob.size;
+
+                const diffPct = file.size > 0
+                    ? Math.round(((compressedBlob.size - file.size) / file.size) * 100)
+                    : 0;
+                const diffLabel = diffPct <= 0 ? `${diffPct}%` : `+${diffPct}%`;
+                addLog(`Done ${file.name}: ${formatBytes(file.size)} -> ${formatBytes(compressedBlob.size)} (${diffLabel})`);
+
+                if (compressedBlob.size >= file.size) {
+                    addLog("Tip: Lower Quality or Resolution Scale for an even smaller file.");
+                }
+
+                saveAs(compressedBlob, `${file.name.replace(/\.pdf$/i, '')}_compressed.pdf`);
             } catch (e) {
                 addLog(`Error: ${e.message}`);
+            } finally {
+                if (pdf) {
+                    await pdf.destroy();
+                }
             }
+        }
+
+        if (totalOriginalBytes > 0) {
+            setCompressStats({
+                originalBytes: totalOriginalBytes,
+                compressedBytes: totalCompressedBytes,
+            });
         }
     };
 
@@ -199,16 +272,21 @@ const PdfTools = () => {
                     {files.length > 0 && (
                         <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
                             <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex justify-between items-center">
-                                <span className="font-medium text-slate-700">{files.length} Files Selected</span>
-                                <button onClick={() => setFiles([])} className="text-red-500 text-xs hover:underline">Clear All</button>
+                                <span className="font-medium text-slate-700">
+                                    {files.length} Files Selected ({formatBytes(files.reduce((sum, f) => sum + (f.size || 0), 0))})
+                                </span>
+                                <button onClick={() => { setFiles([]); setCompressStats(null); }} className="text-red-500 text-xs hover:underline">Clear All</button>
                             </div>
                             <ul className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
                                 {files.map((file, i) => (
-                                    <li key={i} className="px-4 py-2 flex justify-between items-center text-sm">
+                                    <li key={i} className="px-4 py-2 flex justify-between items-center gap-2 text-sm">
                                         <span className="truncate text-slate-600">{file.name}</span>
-                                        <button onClick={() => removeFile(i)} className="text-slate-400 hover:text-red-500">
-                                            <Trash2 size={16} />
-                                        </button>
+                                        <div className="flex items-center gap-3 shrink-0">
+                                            <span className="text-xs font-mono text-slate-400">{formatBytes(file.size)}</span>
+                                            <button onClick={() => removeFile(i)} className="text-slate-400 hover:text-red-500">
+                                                <Trash2 size={16} />
+                                            </button>
+                                        </div>
                                     </li>
                                 ))}
                             </ul>
@@ -221,18 +299,100 @@ const PdfTools = () => {
                         <h3 className="font-bold text-slate-800 mb-4 capitalize">Actions</h3>
 
                         {mode === 'compress' && (
-                            <div className="mb-6">
-                                <label className="block text-sm font-medium text-slate-700 mb-2">Compression Quality: {Math.round(compressQuality * 100)}%</label>
-                                <input
-                                    type="range" min="10" max="100" step="5"
-                                    value={compressQuality * 100}
-                                    onChange={(e) => setCompressQuality(parseInt(e.target.value) / 100)}
-                                    className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
-                                />
-                                <div className="flex justify-between text-xs text-slate-400 mt-1">
-                                    <span>Small Size</span>
-                                    <span>High Quality</span>
+                            <div className="mb-6 space-y-5">
+                                <div>
+                                    <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">Presets</label>
+                                    <div className="grid grid-cols-3 gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => { setCompressQuality(10); setCompressScale(50); }}
+                                            className={`px-2 py-1.5 rounded-lg border text-xs font-medium transition-all ${compressQuality <= 15 && compressScale <= 60 ? 'border-blue-600 bg-blue-50 text-blue-700' : 'border-slate-200 text-slate-600 hover:border-slate-300'}`}
+                                        >
+                                            Smallest
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => { setCompressQuality(60); setCompressScale(100); }}
+                                            className={`px-2 py-1.5 rounded-lg border text-xs font-medium transition-all ${compressQuality === 60 && compressScale === 100 ? 'border-blue-600 bg-blue-50 text-blue-700' : 'border-slate-200 text-slate-600 hover:border-slate-300'}`}
+                                        >
+                                            Balanced
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => { setCompressQuality(85); setCompressScale(150); }}
+                                            className={`px-2 py-1.5 rounded-lg border text-xs font-medium transition-all ${compressQuality >= 80 && compressScale >= 140 ? 'border-blue-600 bg-blue-50 text-blue-700' : 'border-slate-200 text-slate-600 hover:border-slate-300'}`}
+                                        >
+                                            High
+                                        </button>
+                                    </div>
                                 </div>
+
+                                <div>
+                                    <div className="flex justify-between items-center mb-2">
+                                        <label className="text-sm font-medium text-slate-700">Compression Quality</label>
+                                        <span className="px-2 py-0.5 bg-blue-100 text-blue-700 rounded text-xs font-bold">{compressQuality}%</span>
+                                    </div>
+                                    <input
+                                        type="range" min="1" max="100" step="1"
+                                        value={compressQuality}
+                                        onChange={(e) => setCompressQuality(parseInt(e.target.value, 10))}
+                                        className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                                    />
+                                    <div className="flex justify-between text-xs text-slate-400 mt-1">
+                                        <span>1% (Smallest)</span>
+                                        <span>100% (Best Quality)</span>
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <div className="flex justify-between items-center mb-2">
+                                        <label className="text-sm font-medium text-slate-700">Resolution Scale</label>
+                                        <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded text-xs font-mono font-semibold">
+                                            {(compressScale / 100).toFixed(2)}x ({Math.round((compressScale / 100) * 72)} DPI)
+                                        </span>
+                                    </div>
+                                    <input
+                                        type="range" min="20" max="200" step="5"
+                                        value={compressScale}
+                                        onChange={(e) => setCompressScale(parseInt(e.target.value, 10))}
+                                        className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                                    />
+                                    <div className="flex justify-between text-xs text-slate-400 mt-1">
+                                        <span>0.2x (Tiny)</span>
+                                        <span>1.0x (Standard)</span>
+                                        <span>2.0x (Sharp)</span>
+                                    </div>
+                                </div>
+
+                                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer select-none">
+                                    <input
+                                        type="checkbox"
+                                        checked={compressGrayscale}
+                                        onChange={(e) => setCompressGrayscale(e.target.checked)}
+                                        className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                    />
+                                    <span>Grayscale (smaller document size)</span>
+                                </label>
+
+                                {compressStats && (
+                                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-1">
+                                        <div className="flex justify-between text-slate-600">
+                                            <span>Original:</span>
+                                            <span className="font-mono font-medium">{formatBytes(compressStats.originalBytes)}</span>
+                                        </div>
+                                        <div className="flex justify-between text-slate-800 font-semibold">
+                                            <span>Compressed:</span>
+                                            <span className="font-mono text-blue-600">{formatBytes(compressStats.compressedBytes)}</span>
+                                        </div>
+                                        <div className="flex justify-between pt-1 border-t border-slate-200">
+                                            <span className="text-slate-500">Saved:</span>
+                                            <span className={`font-bold ${compressStats.compressedBytes <= compressStats.originalBytes ? 'text-emerald-600' : 'text-amber-600'}`}>
+                                                {compressStats.compressedBytes <= compressStats.originalBytes ? 'Reduced ' : 'Increased '}
+                                                {Math.abs(Math.round(((compressStats.compressedBytes - compressStats.originalBytes) / compressStats.originalBytes) * 100))}%
+                                            </span>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         )}
 
